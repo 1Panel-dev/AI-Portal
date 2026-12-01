@@ -114,6 +114,46 @@ function extractGatewayModelMeta(def) {
  * 独立网关模型同步:adapter.listModels() → portal_models
  * 返回 { backendCount, modelCount, deactivatedCount, skipped? } —— 与 _syncModelsFromPanel 同形
  */
+// ============ 智能路由策略缓存 ============
+// 网关在智能路由开启时会往用户域 /v1/models 注入虚拟模型(autoModelName),但定义层/
+// 控制台/上游账号三个同步源都不含它。授权层(permission.js)和模型行同步都需要这个策略,
+// 而 permission.js 是零 HTTP 依赖的纯函数层 → 同步时把策略缓存进 system_config。
+const SMART_ROUTING_POLICY_KEY = 'gateway_smart_routing_policy';
+
+/** 取智能路由策略: 实时拉取优先(顺手刷新缓存), 失败回落上次缓存; 都没有 → null */
+async function fetchSmartRoutingPolicy(gw) {
+  if (gw && typeof gw.getSmartRoutingPolicy === 'function') {
+    try {
+      const p = await gw.getSmartRoutingPolicy();
+      if (p && typeof p === 'object') {
+        const slim = {
+          enabled: !!p.enabled,
+          routingMode: String(p.routingMode || ''),
+          autoModelName: String(p.autoModelName || ''),
+          simpleModelGroupID: Number.isFinite(p.simpleModelGroupID) ? p.simpleModelGroupID : null,
+          complexModelGroupID: Number.isFinite(p.complexModelGroupID) ? p.complexModelGroupID : null,
+          runtimeEnabled: p.runtimeEnabled === undefined ? true : !!p.runtimeEnabled,
+        };
+        await pool().query(`
+          INSERT INTO system_config (key, value, updated_at)
+          VALUES ($1, $2, CURRENT_TIMESTAMP)
+          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP
+        `, [SMART_ROUTING_POLICY_KEY, JSON.stringify(slim)]);
+        return slim;
+      }
+    } catch (e) {
+      console.warn('[gateway-sync] 智能路由策略拉取失败,回落本地缓存:', e.message);
+    }
+  }
+  try {
+    const r = await pool().query('SELECT value FROM system_config WHERE key = $1', [SMART_ROUTING_POLICY_KEY]);
+    const raw = r.rows[0]?.value;
+    return raw ? (typeof raw === 'string' ? JSON.parse(raw) : raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 async function syncGatewayModels() {
   try {
     return await _syncGatewayModels();
@@ -197,6 +237,20 @@ async function _syncGatewayModels() {
     return { backendCount: 0, modelCount: 0, deactivatedCount: 0, skipped: true };
   }
 
+  // 虚拟模型注入: 智能路由开启时网关 /v1/models 会多出 autoModelName 虚拟模型,
+  // 但上面三个数据源都不含它 → 不注入的话 portal_models 没有行,授权链放行了广场也无物可显。
+  // 必须放在「空响应跳过」之后: 数据源全挂时若仍注入,虚拟模型会成为唯一 items,
+  // 软删会把全部真实模型下架 —— 恰好绕过空响应保护。
+  // is_public=TRUE 自动上架,管理员仍可手动下架(冲突分支不覆盖 is_public)。
+  const policy = await fetchSmartRoutingPolicy(gw);
+  if (policy && policy.enabled && policy.runtimeEnabled !== false && policy.autoModelName) {
+    const vName = policy.autoModelName;
+    if (!items.some(m => String(m?.modelName || m?.name || m?.id || '').trim() === vName)) {
+      items.push({ name: vName, ownedBy: 'AI-Gateway', type: 'text', virtual: true });
+      console.log(`[gateway-sync] 注入智能路由虚拟模型: ${vName}`);
+    }
+  }
+
   // group_name 决定 UPSERT 冲突键 (group_name, model_name)。若直接改用 owned_by,
   // 与历史数据(账号名)不一致 → 旧行全被软删 + 新行 is_public=FALSE → 模型广场清空、
   // 管理员手工上架状态(display_name/描述/图标)全部丢失。
@@ -240,6 +294,9 @@ async function _syncGatewayModels() {
       baseUrl: gwBaseUrl,
       modelType: String(m?.type || m?.protocolType || m?.requestModelType || '').trim(),
       enabled: true,
+      // 虚拟模型自动上架: 网关侧只要智能路由开着就会对覆盖路由组的用户服务它,
+      // 门户若默认下架,授权链修好了广场也看不到。管理员仍可手动下架(冲突分支不覆盖 is_public)。
+      isPublic: m?.virtual === true,
       raw: { ...m, source, meta },
       ...meta,
     });
@@ -265,13 +322,13 @@ async function _syncGatewayModels() {
   //   网关无值(null) → COALESCE 保留门户已有值 —— 网关一个字段都没填时不得把管理端
   //   手填的上下文/能力清成空。新插入行的这几列显式 NULL(而非默认值 FALSE),
   //   以区分「未知」与「明确不支持」。
-  const COLS = 13;
+  const COLS = 14;
   const valuesSql = rows
     .map((_, rowIdx) => {
       const b = rowIdx * COLS;
       return `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}, $${b + 7}, $${b + 8},`
         + ` $${b + 9}::integer, $${b + 10}::integer, $${b + 11}::boolean, $${b + 12}::boolean, $${b + 13}::boolean,`
-        + ` CURRENT_TIMESTAMP, $${b + 3}, FALSE)`;
+        + ` CURRENT_TIMESTAMP, $${b + 3}, $${b + 14}::boolean)`;
     })
     .join(', ');
   const flatParams = rows.flatMap(r => [
@@ -288,6 +345,7 @@ async function _syncGatewayModels() {
     r.toolCalling ?? null,
     r.imageInput ?? null,
     r.multimodal ?? null,
+    r.isPublic === true,
   ]);
 
   let successCount = 0;
@@ -571,6 +629,10 @@ async function _syncGatewayGroups() {
 
     backfilled = exact.rowCount + fuzzy.rowCount;
   }
+
+  // ---- 4. 智能路由策略缓存（授权层注入虚拟模型用；失败不阻断组同步）----
+  // 模型同步 tick 也会刷新一次, 这里保证「只跑组同步」的入口同样拿到最新策略
+  await fetchSmartRoutingPolicy(gw);
 
   await pool().query(`
     INSERT INTO portal_sync_log (sync_type, status, message, total_count, success_count, details)

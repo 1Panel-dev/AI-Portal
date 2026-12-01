@@ -87,6 +87,27 @@ async function _gatewayAllowedModels(user) {
   for (const mg of mgs.rows) {
     for (const m of (mg.models || [])) models.add(m);
   }
+  // 智能路由虚拟模型注入（对齐网关 /v1/models 的行为）:
+  // 网关侧规则(internal/gateway/service.go ServeModels): 智能路由开启 + 用户组覆盖路由组时,
+  // 会往 /v1/models 注入 autoModelName 虚拟模型 —— 该名字不必出现在用户组引用的模型组 models 里
+  // （实测: 研发组只引用 简单/复杂 组, 网关 /v1/models 有 auto, 门户严格交集却把它挡掉）。
+  // 按同步层缓存的策略(gateway_smart_routing_policy)复现同样语义:
+  //   - routingMode=jev:  任一路由组被用户组引用即注入（网关 hasUsableAutoModelWithCandidate JEV 分支）
+  //   - local_vector 默认: 简单+复杂两个路由组都被引用才注入（网关要求两组全部可用）
+  try {
+    const cfg = await pool().query('SELECT value FROM system_config WHERE key = $1', ['gateway_smart_routing_policy']);
+    const raw = cfg.rows[0]?.value;
+    const p = raw ? (typeof raw === 'string' ? JSON.parse(raw) : raw) : null;
+    if (p && p.enabled && p.runtimeEnabled !== false && p.autoModelName) {
+      const routeIds = [p.simpleModelGroupID, p.complexModelGroupID].filter(v => Number.isFinite(v));
+      const mgIdSet = new Set(mgIds.map(Number));
+      const covered = routeIds.length > 0
+        && (p.routingMode === 'jev'
+          ? routeIds.some(id => mgIdSet.has(id))
+          : routeIds.every(id => mgIdSet.has(id)));
+      if (covered) models.add(p.autoModelName);
+    }
+  } catch (_) { /* 策略缓存不可用 → 不注入, 维持原授权语义（宁可少给不可多给） */ }
   return models.size ? Array.from(models) : null;
 }
 
