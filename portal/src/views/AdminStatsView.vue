@@ -86,11 +86,11 @@
             </div>
             <div class="bg-white border border-[rgba(0,0,0,0.06)] rounded-xl p-4">
               <div class="text-xs text-text-secondary mb-1">失败请求</div>
-              <div class="text-xl font-bold text-red-500">{{ fmt(displaySummary.failedRequests ?? 0) }}</div>
+              <div class="text-xl font-bold text-red-500">{{ failuresTracked ? fmt(displaySummary.failedRequests ?? 0) : '—' }}</div>
             </div>
             <div class="bg-white border border-[rgba(0,0,0,0.06)] rounded-xl p-4">
               <div class="text-xs text-text-secondary mb-1">失败率</div>
-              <div class="text-xl font-bold" :class="failRate > 5 ? 'text-red-500' : 'text-text'">{{ failRate }}%</div>
+              <div class="text-xl font-bold" :class="failuresTracked && failRate > 5 ? 'text-red-500' : 'text-text'">{{ failuresTracked ? failRate + '%' : '—' }}</div>
             </div>
             <div class="bg-white border border-[rgba(0,0,0,0.06)] rounded-xl p-4">
               <div class="text-xs text-text-secondary mb-1">缓存命中率</div>
@@ -240,6 +240,8 @@ const summary = computed(() => data.value?.summary || {})
 const trends = computed(() => data.value?.trends || [])
 // 选月份时后端按月范围请求 1Panel, summary 已是该月汇总, 无需本地累加
 const displaySummary = computed(() => summary.value)
+// 网关统计无失败维度（后端 capabilities.failedRequests=false）→ 显示「—」，不用 0 冒充
+const failuresTracked = computed(() => data.value?.capabilities?.failedRequests !== false)
 
 // 失败率 = 失败请求 / 总请求(>5% 红色高亮)
 const failRate = computed(() => {

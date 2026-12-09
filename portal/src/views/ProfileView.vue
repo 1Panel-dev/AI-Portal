@@ -228,7 +228,7 @@
                 <div class="bg-[#f5f9ff] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold text-accent">{{ fmtNum(usageData.summary?.requestCount) }}</div><div class="text-[11px] text-text-tertiary mt-1">近 {{ usageWindowDays }} 天请求</div></div>
                 <div class="bg-[#f5f9ff] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold text-accent">{{ fmtNum(usageData.summary?.totalTokens) }}</div><div class="text-[11px] text-text-tertiary mt-1">近 {{ usageWindowDays }} 天 Token</div></div>
                 <div class="bg-[#f5f5f7] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold text-text">{{ fmtNum(usageData.summary?.cachedTokens) }}</div><div class="text-[11px] text-text-tertiary mt-1">缓存命中</div></div>
-                <div class="bg-[#f5f5f7] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold" :class="(usageData.summary?.failedRequests||0)>0?'text-red-500':'text-text'">{{ fmtNum(usageData.summary?.failedRequests) }}</div><div class="text-[11px] text-text-tertiary mt-1">失败请求</div></div>
+                <div class="bg-[#f5f5f7] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold" :class="(usageData.summary?.failedRequests||0)>0?'text-red-500':'text-text'">{{ usageFailuresTracked ? fmtNum(usageData.summary?.failedRequests) : '—' }}</div><div class="text-[11px] text-text-tertiary mt-1">失败请求</div></div>
               </div>
               <div class="flex items-start gap-1.5 mb-6 text-[11px] text-text-tertiary leading-relaxed">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="mt-0.5 shrink-0"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
@@ -634,6 +634,8 @@ const isEmptyUsageData = computed(() => {
 // 卡片是窗口内滚动用量，不是历史累计 —— 文案必须说清，否则会被当成「越用越少」的 bug
 const usageWindowDays = computed(() => usageData.value?.statsRange?.windowDays || 30)
 const usageRetentionDays = computed(() => usageData.value?.statsRange?.retentionDays || 30)
+// 网关统计无失败维度（capabilities.failedRequests=false）→ 不把 0 当成「零失败」
+const usageFailuresTracked = computed(() => usageData.value?.capabilities?.failedRequests !== false)
 const tokenChartRef = ref(null)
 const reqChartRef = ref(null)
 let tokenChart = null

@@ -1781,25 +1781,33 @@ const userTrendCache = new Map(); // key: gwUserId → { data, expireAt }
 const USER_TREND_TTL = 60 * 1000;
 const USER_TREND_DAYS = 30;
 
-// 个人中心汇总口径：网关 usage-statistics 不传 from/to 时是「最近 retentionDays 天」的
+// 个人中心统计口径：网关 usage-statistics 不传 from/to 时是「最近 retentionDays 天」的
 // 滚动窗口（网关默认 30 天，且 cleanup 会物理删除超期 call_logs）。此前不传 → 页面
 // 卡片叫「总 Token」实际只是最近 30 天，窗口每天前移、老数据滑出，数字就会「越用越少」。
-// 这里显式传窗口（留 1h 余量防「恰好 = now-30d」落边界外触发 400），并把窗口信息回传前端。
+// 现在汇总与逐日趋势共用同一套窗口（北京时区「今天 00:00 往前 days-1 天」→ 现在），
+// 保证「卡片汇总」与「柱状图逐日累加」严格对齐。
 const USER_USAGE_WINDOW_DAYS = 30;
-const USAGE_RETENTION_MARGIN_MS = 3600 * 1000;
+
+function userUsageWindow(days = USER_USAGE_WINDOW_DAYS) {
+  const todayStr = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
+  const todayStart = new Date(`${todayStr}T00:00:00+08:00`);
+  return {
+    from: new Date(todayStart.getTime() - (days - 1) * 86400000),
+    to: new Date(),
+    days,
+  };
+}
 
 async function buildUserDailyTrend(gw, gwUserId, days = USER_TREND_DAYS) {
   const cached = userTrendCache.get(gwUserId);
   if (cached && cached.expireAt > Date.now()) return cached.data;
 
-  // 以北京时区当天 00:00 为基准，往前推 days-1 天，逐日区间到「现在」
-  const todayStr = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
-  const todayStart = new Date(`${todayStr}T00:00:00+08:00`);
-  const from = new Date(todayStart.getTime() - (days - 1) * 86400000);
+  // 与汇总同一套窗口边界（不要让汇总比趋势多算一天，否则卡片总量 > 柱状图累加）
+  const { from, to } = userUsageWindow(days);
 
   // 网关管理域有全局限流（503 management_api_busy），逐日查询统一走
   // 低并发 + 503 退避重试的实现，避免整天数据被静默丢弃导致趋势图空白
-  const points = await buildDailyUsageTrend(gw, { from, to: new Date(), userId: gwUserId });
+  const points = await buildDailyUsageTrend(gw, { from, to, userId: gwUserId });
   userTrendCache.set(gwUserId, { data: points, expireAt: Date.now() + USER_TREND_TTL });
   return points;
 }
@@ -1884,9 +1892,9 @@ router.get('/api/usage/statistics', verifyUser, async (req, res) => {
       }
       // 汇总/模型/供应商/趋势全部按本人所有账号合计
       // 多账号并发 + 页面同时还有趋势逐日调用, 管理域限流(503 busy)是常态, 必须退避重试
-      // 显式传最近 N 天窗口: 不传时网关按自身 retentionDays 滚动, 语义隐含且数字会随窗口滑动变小
-      const winTo = new Date();
-      const winFrom = new Date(winTo.getTime() - USER_USAGE_WINDOW_DAYS * 86400000 + USAGE_RETENTION_MARGIN_MS);
+      // 显式传窗口且与逐日趋势共用同一套边界（不传时网关按自身 retentionDays 滚动,
+      // 语义隐含且数字会随窗口滑动变小；窗口不一致则卡片总量 ≠ 柱状图累加）
+      const { from: winFrom, to: winTo } = userUsageWindow();
       // 保留期可能被管理员改到 30 天以下（网关允许 1~365）, 此时显式窗口越界会 400:
       // 回落到「不传 from/to」= 网关默认窗口（= 当前 retentionDays）, 文案按实际窗口展示
       const fetchOne = async (id) => {
@@ -1928,6 +1936,9 @@ router.get('/api/usage/statistics', verifyUser, async (req, res) => {
           from: winFrom.toISOString(),
           to: winTo.toISOString(),
         },
+        // 能力标记：网关 usage-statistics 没有失败请求维度（failedRequests 恒 0），
+        // 前端不能用 0 冒充「零失败」，要显示「—」
+        capabilities: { failedRequests: false },
         models: mergeDist(raws.flatMap(r => mapDistribution(r.models))),
         providers: mergeDist(raws.flatMap(r => mapDistribution(r.providers))),
       };

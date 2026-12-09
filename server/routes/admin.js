@@ -1753,6 +1753,8 @@ async function gatewayUsageStatisticsHandler(req, res) {
       groups: mapDist(raw.userGroups),
       rankUsers,
       rankTotal,
+      // 能力标记：网关统计无失败请求维度，frontend 显示「—」而不是 0
+      capabilities: { failedRequests: false },
       trendsMeta: {
         source: 'gateway-daily-agg',
         // range: 实际时间范围摘要，帮助前端展示/排查
