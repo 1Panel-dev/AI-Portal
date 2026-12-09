@@ -223,12 +223,16 @@
                     :style="{ width: Math.min((apiKeyData.token_used||0)/(apiKeyData.token_limit||1)*100,100) + '%' }"></div>
                 </div>
               </div>
-              <!-- Summary 卡片 -->
-              <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
-                <div class="bg-[#f5f9ff] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold text-accent">{{ fmtNum(usageData.summary?.requestCount) }}</div><div class="text-[11px] text-text-tertiary mt-1">总请求</div></div>
-                <div class="bg-[#f5f9ff] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold text-accent">{{ fmtNum(usageData.summary?.totalTokens) }}</div><div class="text-[11px] text-text-tertiary mt-1">总 Token</div></div>
+              <!-- Summary 卡片（口径：最近 N 天，非历史累计） -->
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-2">
+                <div class="bg-[#f5f9ff] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold text-accent">{{ fmtNum(usageData.summary?.requestCount) }}</div><div class="text-[11px] text-text-tertiary mt-1">近 {{ usageWindowDays }} 天请求</div></div>
+                <div class="bg-[#f5f9ff] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold text-accent">{{ fmtNum(usageData.summary?.totalTokens) }}</div><div class="text-[11px] text-text-tertiary mt-1">近 {{ usageWindowDays }} 天 Token</div></div>
                 <div class="bg-[#f5f5f7] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold text-text">{{ fmtNum(usageData.summary?.cachedTokens) }}</div><div class="text-[11px] text-text-tertiary mt-1">缓存命中</div></div>
                 <div class="bg-[#f5f5f7] rounded-xl px-4 py-3 text-center"><div class="text-[22px] font-bold" :class="(usageData.summary?.failedRequests||0)>0?'text-red-500':'text-text'">{{ fmtNum(usageData.summary?.failedRequests) }}</div><div class="text-[11px] text-text-tertiary mt-1">失败请求</div></div>
+              </div>
+              <div class="flex items-start gap-1.5 mb-6 text-[11px] text-text-tertiary leading-relaxed">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="mt-0.5 shrink-0"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+                <span>以上为最近 {{ usageWindowDays }} 天的滚动用量（非历史累计）；网关仅保留最近 {{ usageRetentionDays }} 天调用明细，更早数据已清理，因此该数值不会一直增长。</span>
               </div>
               <!-- Token 堆叠柱状图（卡片与月份筛选常驻，仅图表区在无数据时显示提示） -->
               <div class="mb-6">
@@ -626,6 +630,10 @@ const isEmptyUsageData = computed(() => {
   }
   return false
 })
+// 统计窗口（后端 statsRange 下发）：网关只保留最近 retentionDays 天明细，
+// 卡片是窗口内滚动用量，不是历史累计 —— 文案必须说清，否则会被当成「越用越少」的 bug
+const usageWindowDays = computed(() => usageData.value?.statsRange?.windowDays || 30)
+const usageRetentionDays = computed(() => usageData.value?.statsRange?.retentionDays || 30)
 const tokenChartRef = ref(null)
 const reqChartRef = ref(null)
 let tokenChart = null

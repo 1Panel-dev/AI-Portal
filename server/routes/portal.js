@@ -1781,6 +1781,13 @@ const userTrendCache = new Map(); // key: gwUserId → { data, expireAt }
 const USER_TREND_TTL = 60 * 1000;
 const USER_TREND_DAYS = 30;
 
+// 个人中心汇总口径：网关 usage-statistics 不传 from/to 时是「最近 retentionDays 天」的
+// 滚动窗口（网关默认 30 天，且 cleanup 会物理删除超期 call_logs）。此前不传 → 页面
+// 卡片叫「总 Token」实际只是最近 30 天，窗口每天前移、老数据滑出，数字就会「越用越少」。
+// 这里显式传窗口（留 1h 余量防「恰好 = now-30d」落边界外触发 400），并把窗口信息回传前端。
+const USER_USAGE_WINDOW_DAYS = 30;
+const USAGE_RETENTION_MARGIN_MS = 3600 * 1000;
+
 async function buildUserDailyTrend(gw, gwUserId, days = USER_TREND_DAYS) {
   const cached = userTrendCache.get(gwUserId);
   if (cached && cached.expireAt > Date.now()) return cached.data;
@@ -1877,14 +1884,50 @@ router.get('/api/usage/statistics', verifyUser, async (req, res) => {
       }
       // 汇总/模型/供应商/趋势全部按本人所有账号合计
       // 多账号并发 + 页面同时还有趋势逐日调用, 管理域限流(503 busy)是常态, 必须退避重试
+      // 显式传最近 N 天窗口: 不传时网关按自身 retentionDays 滚动, 语义隐含且数字会随窗口滑动变小
+      const winTo = new Date();
+      const winFrom = new Date(winTo.getTime() - USER_USAGE_WINDOW_DAYS * 86400000 + USAGE_RETENTION_MARGIN_MS);
+      // 保留期可能被管理员改到 30 天以下（网关允许 1~365）, 此时显式窗口越界会 400:
+      // 回落到「不传 from/to」= 网关默认窗口（= 当前 retentionDays）, 文案按实际窗口展示
+      const fetchOne = async (id) => {
+        try {
+          return await withBusyRetry(() => gw.getUsageStatistics({
+            userId: id,
+            from: winFrom.toISOString(),
+            to: winTo.toISOString(),
+          }));
+        } catch (e) {
+          if (e && (e.statusCode === 400 || e.code === 'invalid_request')) {
+            console.warn(`[usage/statistics] 显式 ${USER_USAGE_WINDOW_DAYS} 天窗口被拒（保留期可能更短），回落网关默认窗口: ${e.message}`);
+            return withBusyRetry(() => gw.getUsageStatistics({ userId: id }));
+          }
+          throw e;
+        }
+      };
       const [raws, trendLists] = await Promise.all([
-        Promise.all(ids.map(id => withBusyRetry(() => gw.getUsageStatistics({ userId: id })))),
+        Promise.all(ids.map(fetchOne)),
         Promise.all(ids.map(id => buildUserDailyTrend(gw, id).catch(() => []))),
       ]);
+      // 窗口天数 / 保留期以网关返回的 range 为准（管理员可把保留期改到 1~365 天）
+      const firstRange = raws.find(r => r?.range)?.range;
+      const rangeDays = (r) => {
+        const f = Date.parse(r?.from), t = Date.parse(r?.to);
+        if (!Number.isFinite(f) || !Number.isFinite(t) || t <= f) return null;
+        return Math.max(1, Math.round((t - f) / 86400000));
+      };
+      const windowDays = rangeDays(firstRange) || USER_USAGE_WINDOW_DAYS;
+      const retentionDays = Number(firstRange?.retentionDays) || windowDays;
       const data = {
         summary: sumSummaries(raws.map(r => mapSummary(r.summary))),
         trends: mergeTrends(trendLists),
         trendsMeta: { scope: 'user', accounts: ids.length },
+        // 统计窗口元信息：前端据此把「总 Token」标成「近 N 天 Token」并提示保留期
+        statsRange: {
+          windowDays,
+          retentionDays,
+          from: winFrom.toISOString(),
+          to: winTo.toISOString(),
+        },
         models: mergeDist(raws.flatMap(r => mapDistribution(r.models))),
         providers: mergeDist(raws.flatMap(r => mapDistribution(r.providers))),
       };
