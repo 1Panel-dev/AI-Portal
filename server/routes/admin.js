@@ -11,7 +11,7 @@ const { getGateway, resolveProviderName, readProviderName } = require('../lib/ga
 const { toNum, mapSummary, mapDistribution, mapTrends } = require('../lib/gateway/usage-mapper');
 const { escapeLike } = require('../lib/sql-like');
 const { buildDailyUsageTrend } = require('../lib/gateway/usage-trend');
-const { withBusyRetry } = require('../lib/gateway/busy-retry');
+const { withBusyRetry, sleep } = require('../lib/gateway/busy-retry');
 const { inspectPanelBiz } = require('../lib/panel-biz');
 const bcrypt = require('bcrypt');
 const oauthRegistry = require('../oauth');
@@ -1574,6 +1574,105 @@ function quantizeTs(d) {
   return d ? new Date(Math.floor(d.getTime() / GW_STATS_KEY_BUCKET) * GW_STATS_KEY_BUCKET).toISOString() : '';
 }
 
+// 网关调用明细保留天数（GET /admin/call-log-settings，1~365，默认 30）。
+// 统计区间必须按它钳制 —— 写死 30 会让管理员把保留期调大后门户仍只看得到 30 天。
+let gwRetentionCache = { days: 0, expireAt: 0 };
+const GW_RETENTION_TTL = 5 * 60 * 1000;
+async function getGatewayRetentionDays(gw) {
+  if (gwRetentionCache.days && gwRetentionCache.expireAt > Date.now()) return gwRetentionCache.days;
+  let days = 30;
+  try {
+    const s = await gw.getCallLogSettings();
+    const n = Number(s && s.retentionDays);
+    if (Number.isFinite(n) && n >= 1) days = n;
+  } catch (e) {
+    console.warn('[gateway-stats] 读取保留期失败，按 30 天兜底:', e.message);
+  }
+  gwRetentionCache = { days, expireAt: Date.now() + GW_RETENTION_TTL };
+  return days;
+}
+
+// ============ 用户排行：真实全量口径 ============
+// 网关 usage-statistics 的 users[] 分布是「按 request_count DESC LIMIT 20」的固定 Top20
+// （AI-Gateway statistics.go: usageDistributionLimit=20）。拿它排「用量 Top/Bottom 10」
+// 会退化成「请求数前 20 人内部排序」—— Bottom10 根本不是全站用量最少的人。
+// 这里改用 listUsers + 逐用户 usage-statistics 汇总出全量排行；用户数超阈值 / 超时 /
+// 任一用户失败 → 回落分布口径，并用 rankMeta.source 让前端如实标注数据范围。
+const rankCache = new Map(); // key: 量化(from)|量化(to) → { users, expireAt }
+const RANK_CACHE_TTL = 60 * 1000;
+const RANK_MAX_USERS = 60;
+const RANK_CONCURRENCY = 3;
+const RANK_CHUNK_GAP_MS = 60;
+const RANK_DEADLINE_MS = 15000;
+
+async function fetchPerUserRanking(gw, { from, to }) {
+  const key = `${quantizeTs(from)}|${quantizeTs(to)}`;
+  const cached = rankCache.get(key);
+  if (cached) {
+    // in-flight: Top/Bottom 两个并发请求共享同一次逐用户汇总，避免打两遍网关
+    if (cached.promise) return cached.promise;
+    if (cached.expireAt > Date.now()) return cached.users;
+  }
+  const promise = loadPerUserRanking(gw, { from, to }).then((users) => {
+    if (users) {
+      rankCache.set(key, { users, expireAt: Date.now() + RANK_CACHE_TTL });
+      if (rankCache.size > 20) {
+        for (const [k, v] of rankCache) if (!v.promise && v.expireAt <= Date.now()) rankCache.delete(k);
+      }
+    } else {
+      rankCache.delete(key); // 回落分布口径的结果不缓存
+    }
+    return users;
+  });
+  rankCache.set(key, { promise });
+  promise.catch(() => rankCache.delete(key));
+  return promise;
+}
+
+async function loadPerUserRanking(gw, { from, to }) {
+  let list = [];
+  try {
+    list = (await gw.listUsers()) || [];
+  } catch (e) {
+    console.warn('[gateway-rank] 拉取网关用户列表失败，排行回落分布口径:', e.message);
+    return null;
+  }
+  const ids = list.map(u => u.userId ?? u.id).filter(Number.isFinite);
+  if (!ids.length || ids.length > RANK_MAX_USERS) {
+    console.warn(`[gateway-rank] 用户数 ${ids.length} 超出上限 ${RANK_MAX_USERS}，排行回落分布口径`);
+    return null;
+  }
+  const nameOf = new Map(list.map(u => [u.userId ?? u.id, u.username || u.name || '']));
+
+  const deadlineAt = Date.now() + RANK_DEADLINE_MS;
+  const users = [];
+  for (let i = 0; i < ids.length; i += RANK_CONCURRENCY) {
+    if (Date.now() >= deadlineAt) {
+      console.warn(`[gateway-rank] 超过总时限 ${RANK_DEADLINE_MS}ms，排行回落分布口径`);
+      return null;
+    }
+    const chunk = ids.slice(i, i + RANK_CONCURRENCY);
+    const results = await Promise.allSettled(chunk.map(id => withBusyRetry(() => gw.getUsageStatistics({
+      ...(from ? { from: from.toISOString() } : {}),
+      ...(to ? { to: to.toISOString() } : {}),
+      userId: id,
+    }), { maxRetry: 3, baseMs: 200 })));
+    // 任一用户失败都不可信（榜单会缺人）→ 整体回落分布口径
+    if (results.some(r => r.status !== 'fulfilled')) {
+      console.warn('[gateway-rank] 逐用户汇总失败，排行回落分布口径:',
+        results.find(r => r.status !== 'fulfilled')?.reason?.message);
+      return null;
+    }
+    results.forEach((r, idx) => {
+      const s = mapSummary(r.value && r.value.summary);
+      users.push({ gatewayUserId: chunk[idx], name: nameOf.get(chunk[idx]) || '', ...s });
+    });
+    if (i + RANK_CONCURRENCY < ids.length) await sleep(RANK_CHUNK_GAP_MS);
+  }
+
+  return users;
+}
+
 function fetchGwStatsCached(gw, { from, to, gwUserId, needStats, needTrend }) {
   // flags 必须进 key: 钻取未同步用户时 needStats=false(gwUserId 也是 null),
   // 若与全局请求共享 key, 会命中全局缓存返回全部用户排行 —— 恰好绕过「避免新用户看到全局数据」的闸门
@@ -1672,13 +1771,14 @@ async function gatewayUsageStatisticsHandler(req, res) {
 
     const mapDist = mapDistribution;
 
-    // 网关统计仅保留最近 30 天（retentionDays=30）: from/to 超出窗口直接 400 invalid_request,
-    // 因此钳制到保留窗口内; 钳制后区间为空（所选月份完全在窗口外）则不查网关, 返回空数据
-    // 留 1 小时安全余量: 网关以「收到请求的时刻 - 30 天」判定边界, 网络延迟会让
-    // 「恰好 = 本地 now - 30 天」的 from 落在边界外, 触发 400 invalid_request
+    // 网关统计只保留最近 retentionDays 天（网关设置，可调 1~365）: from/to 超出窗口直接 400
+    // invalid_request, 因此按真实保留期钳制; 钳制后区间为空（所选月份完全在窗口外）则不查网关,
+    // 返回空数据。留 1 小时安全余量: 网关以「收到请求的时刻 - retentionDays」判定边界,
+    // 网络延迟会让「恰好 = 本地 now - retentionDays」的 from 落在边界外触发 400
     const RETENTION_MARGIN_MS = 3600 * 1000;
     const now = new Date();
-    const retentionFloor = new Date(now.getTime() - 30 * 24 * 3600 * 1000 + RETENTION_MARGIN_MS);
+    const retentionDays = await getGatewayRetentionDays(gw);
+    const retentionFloor = new Date(now.getTime() - retentionDays * 24 * 3600 * 1000 + RETENTION_MARGIN_MS);
     const parseTs = (v) => {
       if (!v) return null;
       const d = new Date(v);
@@ -1704,9 +1804,28 @@ async function gatewayUsageStatisticsHandler(req, res) {
     // 是否钻取了单用户（有 userId 且 gwUserId 映射成功）: trend 为全局视角, 需标记让前端知道
     const isUserDrilldown = Number.isFinite(uid) && !!gwUserId;
 
+    // 排行数据源: 全局视角才需要（钻取单用户无排行意义）。
+    // 优先用「逐用户汇总」拿到真实全量排行；失败/用户过多则回落网关 users[] 分布（仅 Top20）
+    let rankMeta = { source: 'distribution-top20', limit: 20 };
+    let perUserRanks = null;
+    if (needStats && !gwUserId) {
+      perUserRanks = await fetchPerUserRanking(gw, { from, to });
+      if (perUserRanks) rankMeta = { source: 'per-user', total: perUserRanks.length };
+    }
+
     // users[] 分布 → 排行（回填门户用户 id, 对齐 1Panel rankUsers 的 userId 语义）
     const gwUsers = Array.isArray(raw.users) ? raw.users : [];
-    const gwIds = gwUsers.map(u => u.id).filter(Number.isFinite);
+    const baseRows = perUserRanks
+      ? perUserRanks.map(u => ({
+          id: u.gatewayUserId,
+          name: u.name,
+          requestCount: u.requestCount,
+          inputTokens: u.promptTokens,
+          outputTokens: u.completionTokens,
+          cachedTokens: u.cachedTokens,
+        }))
+      : gwUsers;
+    const gwIds = baseRows.map(u => u.id).filter(Number.isFinite);
     const portalMap = new Map(); // gateway_user_id -> { panel_user_id, id, username }
     if (gwIds.length) {
       const r = await global.pool.query(
@@ -1715,7 +1834,7 @@ async function gatewayUsageStatisticsHandler(req, res) {
       );
       for (const row of r.rows) portalMap.set(row.gateway_user_id, row);
     }
-    let rankUsers = gwUsers.map(u => {
+    let rankUsers = baseRows.map(u => {
       const p = portalMap.get(u.id) || null;
       const promptTokens = toNum(u.inputTokens);
       const completionTokens = toNum(u.outputTokens);
@@ -1753,10 +1872,13 @@ async function gatewayUsageStatisticsHandler(req, res) {
       groups: mapDist(raw.userGroups),
       rankUsers,
       rankTotal,
+      // 排行数据源: per-user = 全量真实排行; distribution-top20 = 网关分布仅含请求数 Top20
+      rankMeta,
       // 能力标记：网关统计无失败请求维度，frontend 显示「—」而不是 0
       capabilities: { failedRequests: false },
       trendsMeta: {
         source: 'gateway-daily-agg',
+        retentionDays,
         // range: 实际时间范围摘要，帮助前端展示/排查
         range: {
           from: from ? from.toISOString() : null,
@@ -1767,7 +1889,7 @@ async function gatewayUsageStatisticsHandler(req, res) {
         userScope: gwUserId ? 'per-user' : 'global',
         note: gwUserId
           ? '趋势与汇总按所选用户过滤（逐日汇总）'
-          : '趋势与汇总按所选月份范围（逐日汇总）；网关仅保留最近 30 天，超出部分无数据则显示空',
+          : `趋势与汇总按所选月份范围（逐日汇总）；网关仅保留最近 ${retentionDays} 天，超出部分无数据则显示空`,
       },
     });
   } catch (err) {

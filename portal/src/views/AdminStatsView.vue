@@ -33,7 +33,7 @@
               {{ monthLabel }}<span class="text-text-tertiary ml-0.5">▾</span>
             </button>
             <div v-if="monthOpen" class="absolute left-0 top-full mt-1 bg-white border border-[rgba(0,0,0,0.08)] rounded-lg shadow-lg z-30 max-h-[182px] overflow-y-auto">
-              <div @click="selectedMonth = ''; monthOpen = false" class="px-3 py-1.5 text-xs cursor-pointer hover:bg-accent hover:text-white transition-colors whitespace-nowrap" :class="{ 'bg-accent/10 text-accent font-medium': !selectedMonth }">全部月份</div>
+              <div @click="selectedMonth = ''; monthOpen = false" class="px-3 py-1.5 text-xs cursor-pointer hover:bg-accent hover:text-white transition-colors whitespace-nowrap" :class="{ 'bg-accent/10 text-accent font-medium': !selectedMonth }">{{ allMonthsLabel }}</div>
               <div v-for="m in monthOptions" :key="m.value" @click="selectedMonth = m.value; monthOpen = false" class="px-3 py-1.5 text-xs cursor-pointer hover:bg-accent hover:text-white transition-colors whitespace-nowrap" :class="{ 'bg-accent/10 text-accent font-medium': selectedMonth === m.value }">{{ m.label }}</div>
             </div>
           </div>
@@ -93,7 +93,7 @@
               <div class="text-xl font-bold" :class="failuresTracked && failRate > 5 ? 'text-red-500' : 'text-text'">{{ failuresTracked ? failRate + '%' : '—' }}</div>
             </div>
             <div class="bg-white border border-[rgba(0,0,0,0.06)] rounded-xl p-4">
-              <div class="text-xs text-text-secondary mb-1">缓存命中率</div>
+              <div class="text-xs text-text-secondary mb-1">缓存命中率（占输入）</div>
               <div class="text-xl font-bold text-emerald-600">{{ cacheHitRate }}%</div>
             </div>
             <div class="bg-white border border-[rgba(0,0,0,0.06)] rounded-xl p-4">
@@ -118,12 +118,12 @@
         <!-- 用量 Top 10 / Bottom 10 -->
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
           <div class="bg-white border border-[rgba(0,0,0,0.06)] rounded-xl p-4">
-            <div class="text-sm font-semibold text-text mb-3">用量 Top 10</div>
+            <div class="text-sm font-semibold text-text mb-3">{{ rankTitle('top') }}</div>
             <div v-if="selectedUser" class="text-xs text-accent mb-2">当前用户：{{ selectedUserName }}</div>
             <div ref="redChartRef" style="height:280px"></div>
           </div>
           <div class="bg-white border border-[rgba(0,0,0,0.06)] rounded-xl p-4">
-            <div class="text-sm font-semibold text-text mb-3">用量 Bottom 10</div>
+            <div class="text-sm font-semibold text-text mb-3">{{ rankTitle('bottom') }}</div>
             <div v-if="selectedUser" class="text-xs text-accent mb-2">当前用户：{{ selectedUserName }}</div>
             <div ref="blackChartRef" style="height:280px"></div>
           </div>
@@ -148,8 +148,8 @@
               <div class="h-4 bg-surface-secondary rounded overflow-hidden"><div class="h-full bg-amber-500 rounded" :style="{ width: pct(data.summary?.completionTokens, data.summary?.totalTokens) + '%' }"></div></div>
             </div>
             <div>
-              <div class="flex justify-between text-xs mb-1"><span class="text-text-secondary">Cached</span><span class="text-text-tertiary">{{ fmtTokens(data.summary?.cachedTokens) }}</span></div>
-              <div class="h-4 bg-surface-secondary rounded overflow-hidden"><div class="h-full bg-emerald-400 rounded" :style="{ width: pct(data.summary?.cachedTokens, data.summary?.totalTokens) + '%' }"></div></div>
+              <div class="flex justify-between text-xs mb-1"><span class="text-text-secondary">Cached（含在输入内）</span><span class="text-text-tertiary">{{ fmtTokens(data.summary?.cachedTokens) }}</span></div>
+              <div class="h-4 bg-surface-secondary rounded overflow-hidden"><div class="h-full bg-emerald-400 rounded" :style="{ width: pct(data.summary?.cachedTokens, data.summary?.promptTokens) + '%' }"></div></div>
             </div>
           </div>
         </div>
@@ -201,22 +201,37 @@ const distTabs = [
   { key: 'tokens', label: 'Tokens' },
 ]
 
-// 月份下拉选项：近 12 个月 + 全部
-const monthOptions = (() => {
+// 网关模式识别：网关只保留最近 retentionDays 天明细（默认 30，可调 1~365），
+// 月份下拉必须按窗口收敛，否则选到窗口外的月份必然「暂无数据」，看起来像数据丢了
+const isGatewayStats = computed(() => data.value?.trendsMeta?.source === 'gateway-daily-agg')
+const retentionDays = computed(() => Number(data.value?.trendsMeta?.retentionDays) || 30)
+// 月份下拉选项：1Panel 模式近 12 个月；网关模式只给保留窗口覆盖到的月份
+const monthOptions = computed(() => {
   const now = new Date()
+  let count = 12
+  if (isGatewayStats.value) {
+    const from = new Date(now.getTime() - retentionDays.value * 86400000)
+    count = Math.max(1, Math.min(12,
+      (now.getFullYear() - from.getFullYear()) * 12 + (now.getMonth() - from.getMonth()) + 1))
+  }
   const opts = []
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < count; i++) {
     const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
     const val = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
     const label = `${d.getFullYear()}年${d.getMonth() + 1}月`
     opts.push({ value: val, label })
   }
   return opts
-})()
-// 默认选中当月(首次加载按当月范围请求 1Panel); 空串=全部月份
-const currentMonthValue = monthOptions[0]?.value || ''
-const selectedMonth = ref(currentMonthValue)
+})
+// 默认选中当月(首次加载按当月范围请求); 空串 = 全部（网关模式下实际是「最近 N 天」）
+const selectedMonth = ref(`${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`)
 const monthOpen = ref(false)
+// 选项收敛后若当前选中不在范围内 → 回落到最近一个月，避免一直查空区间
+watch(monthOptions, (opts) => {
+  if (selectedMonth.value && !opts.some(o => o.value === selectedMonth.value)) {
+    selectedMonth.value = opts[0]?.value || ''
+  }
+}, { immediate: true })
 
 // 北京月份 YYYY-MM -> 1Panel UTC ISO 时间范围
 // startTime = 北京 m/1 00:00 -> UTC 前一天 16:00(浏览器 +8 时区 toISOString 自动换算)
@@ -229,9 +244,10 @@ function monthToRange(yyyymm) {
   }
 }
 
+const allMonthsLabel = computed(() => isGatewayStats.value ? `最近 ${retentionDays.value} 天` : '全部月份')
 const monthLabel = computed(() => {
-  if (!selectedMonth.value) return '全部月份'
-  const m = monthOptions.find(o => o.value === selectedMonth.value)
+  if (!selectedMonth.value) return allMonthsLabel.value
+  const m = monthOptions.value.find(o => o.value === selectedMonth.value)
   return m ? m.label : selectedMonth.value
 })
 
@@ -250,12 +266,12 @@ const failRate = computed(() => {
   if (!total) return '0.0'
   return ((failed / total) * 100).toFixed(1)
 })
-// 缓存命中率 = cachedTokens / totalTokens
+// 缓存命中率 = cachedTokens / 输入（cached 是输入的明细子集，用 输入+输出 作分母会低估）
 const cacheHitRate = computed(() => {
-  const total = displaySummary.value?.totalTokens || 0
+  const input = displaySummary.value?.promptTokens || 0
   const cached = displaySummary.value?.cachedTokens || 0
-  if (!total) return '0.0'
-  return ((cached / total) * 100).toFixed(1)
+  if (!input) return '0.0'
+  return ((cached / input) * 100).toFixed(1)
 })
 // 平均 Token/请求 = totalTokens / requestCount
 const avgTokensPerReq = computed(() => {
@@ -315,6 +331,13 @@ const filteredUsers = computed(() => {
 const topRank = ref([])
 // bottomRank: 单独一次 rankOrder=ascending 请求拿到的用量最少 10 个(已升序, 最少的在前)
 const bottomRank = ref([])
+// 榜单标题按数据源如实标注: 后端 rankMeta.source = 'per-user' 才是全量真实排行;
+// 'distribution-top20' 说明网关 users[] 分布只有请求数 Top20, Bottom10 并非全站最少
+const rankIsFull = computed(() => data.value?.rankMeta?.source === 'per-user')
+const rankTitle = (kind) => {
+  if (rankIsFull.value) return kind === 'top' ? '用量 Top 10' : '用量 Bottom 10'
+  return kind === 'top' ? '用量 Top 10（请求量前 20 用户内）' : '用量后 10 位（请求量前 20 用户内）'
+}
 // topUsers: Top 10 降序(1Panel 已排好序), 最高在前
 const topUsers = computed(() => topRank.value)
 // bottomUsers: 最少在下、往上递增 -> 升序数组 reverse 成[最多...最少], 配合 yAxis inverse:true
@@ -362,6 +385,10 @@ function initTrendChart() {
       formatter: (params) => {
         const date = params[0]?.axisValue || ''
         let html = `<div style="font-weight:600;margin-bottom:4px;color:#1D2129">${date}</div>`
+        // 补零日（限流/超时没拉到）如实标注，避免与「当天真的零用量」混淆
+        if (trends.value.find(t => t.name === date)?.zeroFilled) {
+          html += `<div style="color:#f59e0b;margin-bottom:4px">该日数据暂缺（网关限流/超时），按 0 展示</div>`
+        }
         const map = { promptTokens: '输入', completionTokens: '输出' }
         const colors = { promptTokens: '#3b82f6', completionTokens: '#34d399' }
         params.forEach(p => {

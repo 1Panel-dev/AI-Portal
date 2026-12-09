@@ -170,6 +170,10 @@
  *   返回 { range, granularity, from, to, buckets:[{start, inputTokens, outputTokens,
  *   totalTokens, cachedTokens}] }，最长仅最近 30 天 —— 门户趋势图的数据源，调用方需向
  *   前端说明「趋势不随月份筛选变化」。
+ * @property {() => Promise<{retentionDays:number}>} getCallLogSettings
+ *   可选（仅 AI-Gateway）：GET /admin/call-log-settings，返回调用明细保留天数（1~365，默认 30）。
+ *   usage-statistics 的可用窗口由它决定（from 早于 now-retentionDays 直接 400），
+ *   门户钳制统计区间必须读它，不得写死 30。
  */
 
 module.exports = {};

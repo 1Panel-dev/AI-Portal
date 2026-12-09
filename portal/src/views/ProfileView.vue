@@ -597,11 +597,20 @@ const usageLoading = ref(false)
 const usageError = ref('')
 const selectedMonth = ref(new Date().getMonth() + 1)
 const selectedYear = ref(new Date().getFullYear())
-// 可选的年月列表：往前 12 个月 + 当前月
+// 可选的年月列表：往前 13 个月 + 当前月
+// 网关模式下后端只返回最近 windowDays 天（statsRange 下发），窗口外的月份必然「暂无数据」，
+// 因此按窗口收敛选项，避免给用户一堆永远空白的月份
 const monthOptions = computed(() => {
-  const opts = []
   const now = new Date()
-  for (let i = 0; i < 13; i++) {
+  const win = usageData.value?.statsRange
+  let count = 13
+  if (win) {
+    const from = new Date(now.getTime() - (Number(win.windowDays) || 30) * 86400000)
+    count = Math.max(1, Math.min(13,
+      (now.getFullYear() - from.getFullYear()) * 12 + (now.getMonth() - from.getMonth()) + 1))
+  }
+  const opts = []
+  for (let i = 0; i < count; i++) {
     const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
     opts.push({ year: d.getFullYear(), month: d.getMonth() + 1, label: `${d.getFullYear()}-${d.getMonth() + 1}月`, value: `${d.getFullYear()}-${d.getMonth() + 1}` })
   }
@@ -610,6 +619,12 @@ const monthOptions = computed(() => {
 const selectedYM = ref(`${selectedYear.value}-${selectedMonth.value}`)
 const monthOpen = ref(false)
 watch(selectedYM, (v) => { const [y, m] = v.split('-').map(Number); selectedYear.value = y; selectedMonth.value = m })
+// 选项按统计窗口收敛后，若当前选中已不在范围内 → 回落到最近一个月
+watch(monthOptions, (opts) => {
+  if (opts.length && !opts.some(o => o.value === selectedYM.value)) {
+    selectedYM.value = opts[0].value
+  }
+}, { immediate: true })
 const monthLabel = computed(() => `${selectedYear.value}-${selectedMonth.value}月`)
 const fmtNum = (n) => { if (n == null) return '0'; if (n >= 1000000) return (n/1000000).toFixed(1)+'M'; if (n >= 1000) return (n/1000).toFixed(1)+'K'; return String(n) }
 const filteredTrends = computed(() => {
@@ -617,7 +632,9 @@ const filteredTrends = computed(() => {
   if (!t) return []
   const ym = `${selectedYear.value}-${String(selectedMonth.value).padStart(2, '0')}`
   // 按月份过滤 + 排除全零数据（接口可能返回无数据的日期）
-  return t.filter(v => v.name && v.name.startsWith(ym) && ((v.requestCount || 0) + (v.totalTokens || 0) > 0))
+  // 补零日(zeroFilled: 网关限流/超时没拉到)保留, 让 tooltip 能如实标注「数据暂缺」
+  return t.filter(v => v.name && v.name.startsWith(ym)
+    && (v.zeroFilled || ((v.requestCount || 0) + (v.totalTokens || 0) > 0)))
 })
 // 趋势卡片常驻（含月份筛选），无数据时仅图表区显示「暂无数据」
 const isEmptyUsageData = computed(() => {
@@ -667,6 +684,10 @@ function initTokenChart() {
       formatter: (params) => {
         const d = params[0]?.axisValue || ''
         let html = `<div style="font-weight:600;margin-bottom:4px;color:#1D2129">${d}</div>`
+        // 补零日（网关限流/超时没拉到）如实标注，避免与「当天真的零用量」混淆
+        if (filteredTrends.value.find(t => t.name === d)?.zeroFilled) {
+          html += `<div style="color:#f59e0b;margin-bottom:4px">该日数据暂缺（网关限流/超时），按 0 展示</div>`
+        }
         const map = { promptTokens: '输入', completionTokens: '输出' }
         const colors = { promptTokens: '#005eeb', completionTokens: '#10b981' }
         let total = 0

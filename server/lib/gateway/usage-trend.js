@@ -53,6 +53,8 @@ function buildDayRanges(from, to) {
 }
 
 const ZERO_POINT = { requestCount: 0, failedRequests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 };
+// 补零的天打标记：前端据此提示「数据暂缺」，避免与「当天真的零用量」混淆
+const ZERO_FILLED = { ...ZERO_POINT, zeroFilled: true };
 
 async function fetchDayWithRetry(gw, day, userId) {
   return withBusyRetry(
@@ -85,7 +87,7 @@ async function buildDailyUsageTrend(gw, { from, to, userId, deadlineMs = DEFAULT
     // 已过总时限：本批及后续全部补零，不再发请求
     if (Date.now() >= deadlineAt) {
       console.warn(`[gateway-trend] 超过总时限 ${deadlineMs}ms，${chunk.length} 天补零（不阻断统计响应）`);
-      chunk.forEach((d) => points.push({ name: d.name, ...ZERO_POINT }));
+      chunk.forEach((d) => points.push({ name: d.name, ...ZERO_FILLED }));
       continue;
     }
     const remaining = Math.max(500, deadlineAt - Date.now());
@@ -105,7 +107,7 @@ async function buildDailyUsageTrend(gw, { from, to, userId, deadlineMs = DEFAULT
       } else {
         // 重试后仍失败：补零并告警，保证折线连续
         console.warn(`[gateway-trend] ${chunk[idx].name} 拉取失败，补零:`, r.reason && r.reason.message);
-        points.push({ name: chunk[idx].name, ...ZERO_POINT });
+        points.push({ name: chunk[idx].name, ...ZERO_FILLED });
       }
     });
     if (i + CONCURRENCY < ranges.length && Date.now() < deadlineAt) await sleep(CHUNK_GAP_MS);

@@ -529,6 +529,15 @@ async function getTokenTrend({ range = '30d', timezoneOffsetMinutes = 480 } = {}
   });
 }
 
+/**
+ * GET /admin/call-log-settings —— 调用明细保留天数（1~365，默认 30）。
+ * usage-statistics 的可用窗口由它决定：from 早于 now-retentionDays 直接 400。
+ * 门户据此动态钳制统计区间，不要写死 30。
+ */
+async function getCallLogSettings() {
+  return request('GET', '/admin/call-log-settings');
+}
+
 // ============ 元信息 / 连接校验 ============
 
 async function verifyConnection(opts = {}) {
@@ -567,4 +576,5 @@ module.exports = {
   verifyConnection,
   getUsageStatistics,
   getTokenTrend,
+  getCallLogSettings,
 };
