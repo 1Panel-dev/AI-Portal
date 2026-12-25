@@ -1770,15 +1770,19 @@ router.delete('/api/skillctl-token', verifyUser, async (req, res) => {
 });
 
 // GET /api/usage/statistics — 当前用户的 Token 用量统计（代理 1Panel usage API）
-// 内存缓存 30s，按用户维度，避免并发/频繁刷新重复打 1Panel
-const usageCache = new Map(); // key: userId → { data, expireAt }
+// 内存缓存 30s，按用户+provider 维度，避免并发/频繁刷新重复打上游
+const usageCache = new Map(); // key: `${provider}:${userId}` → { data, expireAt }
+const usageInflight = new Map(); // 单飞：缓存未命中时并发请求共享同一次上游拉取
 const USAGE_CACHE_TTL = 30 * 1000;
 
 // 网关 /admin/overview/token-trend 是【全平台】滚动窗口，不支持 userId 过滤；
 // 个人中心要的是「本人」趋势，因此按天调用 usage-statistics(userId + from/to) 自行汇总。
-// 结果按 gateway_user_id 缓存 60s，避免每次打开个人中心都打 30 次网关。
-const userTrendCache = new Map(); // key: gwUserId → { data, expireAt }
-const USER_TREND_TTL = 60 * 1000;
+// 结果按 gateway_user_id + 窗口起点缓存，避免每次打开个人中心都打 30 次网关。
+const userTrendCache = new Map(); // key: `${gwUserId}:${windowFrom}` → { data, expireAt }
+const userTrendInflight = new Map(); // 单飞：同一账号同一窗口并发生拉时只打一轮网关请求
+// 与 usageCache 同步过期：两者 TTL 不一致时，30~60s 内会「汇总已更新、趋势仍是旧值」，
+// 页面卡片与柱状图短暂对不上；同 TTL 保证每次重算两者一起刷新
+const USER_TREND_TTL = USAGE_CACHE_TTL;
 const USER_TREND_DAYS = 30;
 
 // 个人中心统计口径：网关 usage-statistics 不传 from/to 时是「最近 retentionDays 天」的
@@ -1798,18 +1802,36 @@ function userUsageWindow(days = USER_USAGE_WINDOW_DAYS) {
   };
 }
 
-async function buildUserDailyTrend(gw, gwUserId, days = USER_TREND_DAYS) {
-  const cached = userTrendCache.get(gwUserId);
+// 从网关响应 range 取实际生效的 [from, to)：网关会把超前的 to 钳制到它自己的 now，
+// 若两边服务器时钟有偏差，直接用本地 winTo 会让趋势末段与汇总差几秒
+function winFromRawRange(raw, fallback) {
+  const f = Date.parse(raw?.range?.from), t = Date.parse(raw?.range?.to);
+  return Number.isFinite(f) && Number.isFinite(t) && t > f
+    ? { from: new Date(f), to: new Date(t) }
+    : fallback;
+}
+
+async function buildUserDailyTrend(gw, gwUserId, win = null) {
+  // 窗口起点进缓存 key：跨北京零点后窗口整体前移一天，不能复用昨天那套点
+  const { from, to } = win || userUsageWindow(USER_TREND_DAYS);
+  const cacheKey = `${gwUserId}:${from.toISOString()}`;
+  const cached = userTrendCache.get(cacheKey);
   if (cached && cached.expireAt > Date.now()) return cached.data;
+  if (userTrendInflight.has(cacheKey)) return userTrendInflight.get(cacheKey);
 
-  // 与汇总同一套窗口边界（不要让汇总比趋势多算一天，否则卡片总量 > 柱状图累加）
-  const { from, to } = userUsageWindow(days);
-
-  // 网关管理域有全局限流（503 management_api_busy），逐日查询统一走
-  // 低并发 + 503 退避重试的实现，避免整天数据被静默丢弃导致趋势图空白
-  const points = await buildDailyUsageTrend(gw, { from, to, userId: gwUserId });
-  userTrendCache.set(gwUserId, { data: points, expireAt: Date.now() + USER_TREND_TTL });
-  return points;
+  const task = (async () => {
+    // 网关管理域有全局限流（503 management_api_busy），逐日查询统一走
+    // 低并发 + 503 退避重试的实现，避免整天数据被静默丢弃导致趋势图空白
+    const points = await buildDailyUsageTrend(gw, { from, to, userId: gwUserId });
+    // 同一账号只保留当前窗口的缓存，避免跨天遗留 key 无限增长
+    for (const k of userTrendCache.keys()) {
+      if (k.startsWith(`${gwUserId}:`)) userTrendCache.delete(k);
+    }
+    userTrendCache.set(cacheKey, { data: points, expireAt: Date.now() + USER_TREND_TTL });
+    return points;
+  })();
+  userTrendInflight.set(cacheKey, task);
+  try { return await task; } finally { userTrendInflight.delete(cacheKey); }
 }
 
 // 门户用户 → 网关用户 id。
@@ -1819,16 +1841,20 @@ async function buildUserDailyTrend(gw, gwUserId, days = USER_TREND_DAYS) {
 async function resolveGatewayUserIds(gw, pu) {
   if (pu.gateway_user_id) return [pu.gateway_user_id];
 
-  const uname = (pu.username || '').trim().toLowerCase();
-  if (!uname) return [];
+  const raw = (pu.username || '').trim();
+  if (!raw) return [];
   try {
-    const list = await gw.listUsers();
-    for (const x of (list || [])) {
-      const gid = x.userId ?? x.id;   // listUsers() 返回的是 userId 字段
-      if (!Number.isFinite(gid)) continue;
-      const gu = (x.username || '').trim().toLowerCase();
-      if (gu && gu === uname) return [gid];
-    }
+    const list = (await gw.listUsers()) || [];
+    const mapped = list
+      .map(x => ({ gid: x.userId ?? x.id, gu: (x.username || '').trim() })) // listUsers() 返回的是 userId 字段
+      .filter(x => Number.isFinite(x.gid) && x.gu);
+    // 禁止裸 lower() 一对多匹配：门户/网关可能同时存在仅大小写不同的账号
+    // (ZhaoLeiBo / zhaoleibo)，必须精确匹配优先，大小写不敏感仅在两侧都唯一时兜底
+    const exact = mapped.filter(x => x.gu === raw);
+    if (exact.length === 1) return [exact[0].gid];
+    if (exact.length > 1) return [];
+    const ci = mapped.filter(x => x.gu.toLowerCase() === raw.toLowerCase());
+    if (ci.length === 1) return [ci[0].gid];
   } catch (e) {
     console.warn('个人中心解析网关用户失败:', e.message);
   }
@@ -1849,14 +1875,19 @@ function sumSummaries(list) {
 /** 多个账号的分布按名称合并（模型/供应商） */
 function mergeDist(rows) {
   const m = new Map();
+  const NUM_FIELDS = ['requestCount', 'promptTokens', 'completionTokens', 'totalTokens', 'cachedTokens'];
   for (const r of rows) {
     if (!r) continue;
     const k = r.name || r.key || '';
-    const cur = m.get(k) || { ...r };
-    for (const f of ['requestCount', 'promptTokens', 'completionTokens', 'totalTokens', 'cachedTokens']) {
-      cur[f] = (Number(cur[f]) || 0) + (Number(r[f]) || 0);
+    const cur = m.get(k);
+    if (!cur) {
+      // 首项直接作为累计值落表：不能先 {...r} 再累加 r（会把首项数值翻倍）
+      const base = { ...r };
+      for (const f of NUM_FIELDS) base[f] = Number(r[f]) || 0;
+      m.set(k, base);
+      continue;
     }
-    m.set(k, cur);
+    for (const f of NUM_FIELDS) cur[f] = (cur[f] || 0) + (Number(r[f]) || 0);
   }
   return Array.from(m.values()).sort((a, b) => (b.totalTokens || 0) - (a.totalTokens || 0));
 }
@@ -1864,6 +1895,7 @@ function mergeDist(rows) {
 /** 多个账号的逐日趋势按日期合并 */
 function mergeTrends(listOfPoints) {
   const m = new Map();
+  const meta = new Map(); // name → { total, zeroed } 用于还原 zeroFilled 标记
   for (const pts of listOfPoints) {
     for (const p of (pts || [])) {
       const cur = m.get(p.name) || { name: p.name };
@@ -1871,78 +1903,125 @@ function mergeTrends(listOfPoints) {
         if (k === 'name') continue;
         if (typeof v === 'number') cur[k] = (cur[k] || 0) + v;
       }
+      const mt = meta.get(p.name) || { total: 0, zeroed: 0 };
+      mt.total += 1;
+      if (p.zeroFilled) mt.zeroed += 1;
+      meta.set(p.name, mt);
       m.set(p.name, cur);
     }
+  }
+  for (const [name, mt] of meta) {
+    // 布尔值不参与累加，需显式还原：仅当该天所有账号都补零(无任何数值)才标「数据暂缺」，
+    // 任一账号有真实数据时不能误标（否则前端会把真实数据日也提示成暂缺）
+    const merged = m.get(name);
+    const hasValue = (merged.requestCount || 0) + (merged.totalTokens || 0) > 0;
+    if (!hasValue && mt.total > 0 && mt.zeroed === mt.total) merged.zeroFilled = true;
   }
   return Array.from(m.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 router.get('/api/usage/statistics', verifyUser, async (req, res) => {
   try {
+    const providerName = await readProviderName(global.pool);
+    const cacheKey = `${providerName}:${req.portalUser.id}`;
     // V2: 网关模式按 gateway_user_id 查网关统计并映射为门户结构（summary/trends/models/providers）
-    if (await readProviderName(global.pool) === 'ai-gateway') {
-      const cached = usageCache.get(req.portalUser.id);
+    if (providerName === 'ai-gateway') {
+      const cached = usageCache.get(cacheKey);
       if (cached && cached.expireAt > Date.now()) {
         return res.json({ data: cached.data });
       }
-      const gw = await getGateway(global.pool);
-      const ids = await resolveGatewayUserIds(gw, req.portalUser);
-      if (!ids.length) {
-        return res.json({ data: null, hint: '尚未同步到独立网关' });
+      // 缓存未命中时并发请求共享同一 Promise：否则用户连点刷新/多标签页会同时触发
+      // 多轮「30 天逐日查询」（每轮 30+ 次网关请求），直接撞满 management_api_busy 限流
+      if (usageInflight.has(cacheKey)) {
+        const data = await usageInflight.get(cacheKey);
+        return res.json({ data });
       }
-      // 汇总/模型/供应商/趋势全部按本人所有账号合计
-      // 多账号并发 + 页面同时还有趋势逐日调用, 管理域限流(503 busy)是常态, 必须退避重试
-      // 显式传窗口且与逐日趋势共用同一套边界（不传时网关按自身 retentionDays 滚动,
-      // 语义隐含且数字会随窗口滑动变小；窗口不一致则卡片总量 ≠ 柱状图累加）
-      const { from: winFrom, to: winTo } = userUsageWindow();
-      // 保留期可能被管理员改到 30 天以下（网关允许 1~365）, 此时显式窗口越界会 400:
-      // 回落到「不传 from/to」= 网关默认窗口（= 当前 retentionDays）, 文案按实际窗口展示
-      const fetchOne = async (id) => {
-        try {
-          return await withBusyRetry(() => gw.getUsageStatistics({
-            userId: id,
-            from: winFrom.toISOString(),
-            to: winTo.toISOString(),
-          }));
-        } catch (e) {
-          if (e && (e.statusCode === 400 || e.code === 'invalid_request')) {
-            console.warn(`[usage/statistics] 显式 ${USER_USAGE_WINDOW_DAYS} 天窗口被拒（保留期可能更短），回落网关默认窗口: ${e.message}`);
-            return withBusyRetry(() => gw.getUsageStatistics({ userId: id }));
-          }
-          throw e;
+      const task = (async () => {
+        const gw = await getGateway(global.pool);
+        const ids = await resolveGatewayUserIds(gw, req.portalUser);
+        if (!ids.length) {
+          const err = new Error('尚未同步到独立网关');
+          err.code = 'GATEWAY_USER_UNBOUND';
+          throw err;
         }
-      };
-      const [raws, trendLists] = await Promise.all([
-        Promise.all(ids.map(fetchOne)),
-        Promise.all(ids.map(id => buildUserDailyTrend(gw, id).catch(() => []))),
-      ]);
-      // 窗口天数 / 保留期以网关返回的 range 为准（管理员可把保留期改到 1~365 天）
-      const firstRange = raws.find(r => r?.range)?.range;
-      const rangeDays = (r) => {
-        const f = Date.parse(r?.from), t = Date.parse(r?.to);
-        if (!Number.isFinite(f) || !Number.isFinite(t) || t <= f) return null;
-        return Math.max(1, Math.round((t - f) / 86400000));
-      };
-      const windowDays = rangeDays(firstRange) || USER_USAGE_WINDOW_DAYS;
-      const retentionDays = Number(firstRange?.retentionDays) || windowDays;
-      const data = {
-        summary: sumSummaries(raws.map(r => mapSummary(r.summary))),
-        trends: mergeTrends(trendLists),
-        trendsMeta: { scope: 'user', accounts: ids.length },
-        // 统计窗口元信息：前端据此把「总 Token」标成「近 N 天 Token」并提示保留期
-        statsRange: {
-          windowDays,
-          retentionDays,
-          from: winFrom.toISOString(),
-          to: winTo.toISOString(),
-        },
-        // 能力标记：网关 usage-statistics 没有失败请求维度（failedRequests 恒 0），
-        // 前端不能用 0 冒充「零失败」，要显示「—」
-        capabilities: { failedRequests: false },
-        models: mergeDist(raws.flatMap(r => mapDistribution(r.models))),
-        providers: mergeDist(raws.flatMap(r => mapDistribution(r.providers))),
-      };
-      usageCache.set(req.portalUser.id, { data, expireAt: Date.now() + USAGE_CACHE_TTL });
+        // 汇总/模型/供应商/趋势全部按本人账号统计
+        // 显式传窗口且与逐日趋势共用同一套边界（不传时网关按自身 retentionDays 滚动,
+        // 语义隐含且数字会随窗口滑动变小；窗口不一致则卡片总量 ≠ 柱状图累加）
+        const { from: winFrom, to: winTo } = userUsageWindow();
+        // 保留期可能被管理员改到 30 天以下（网关允许 1~365）, 此时显式窗口越界会 400:
+        // 回落到「不传 from/to」= 网关默认窗口（= 当前 retentionDays）, 文案按实际窗口展示
+        const fetchOne = async (id) => {
+          const fbWin = { from: winFrom, to: winTo };
+          try {
+            const raw = await withBusyRetry(() => gw.getUsageStatistics({
+              userId: id,
+              from: winFrom.toISOString(),
+              to: winTo.toISOString(),
+            }));
+            return { raw, win: winFromRawRange(raw, fbWin) };
+          } catch (e) {
+            // ai-gateway 适配器的错误对象把 HTTP 状态放在 e.status（不是 statusCode），
+            // 两处都判；400 / code=invalid_request 都视为「窗口越界」走默认窗口回退
+            if (e && (e.status === 400 || e.statusCode === 400 || e.code === 'invalid_request')) {
+              console.warn(`[usage/statistics] 显式 ${USER_USAGE_WINDOW_DAYS} 天窗口被拒（保留期可能更短），回落网关默认窗口: ${e.message}`);
+              const raw = await withBusyRetry(() => gw.getUsageStatistics({ userId: id }));
+              // 回退后的趋势必须按网关实际生效的 range 逐日，否则仍请求 30 天区间会被连续
+              // 400 拒掉，把保留期外的日期全标成「数据暂缺」（与汇总窗口也对不齐）
+              return { raw, win: winFromRawRange(raw, fbWin) };
+            }
+            throw e;
+          }
+        };
+        // 先拿汇总（决定每个账号实际生效的统计窗口），再按同一窗口逐日拉趋势：
+        // 汇总与趋势共用同一对 from/to 时刻，柱状图累加严格等于卡片总量
+        const fetched = await Promise.all(ids.map(async (id) => ({ id, ...(await fetchOne(id)) })));
+        const raws = fetched.map(x => x.raw);
+        const trendLists = await Promise.all(
+          fetched.map(x => buildUserDailyTrend(gw, x.id, x.win).catch(() => []))
+        );
+        // 窗口天数 / 保留期以网关返回的 range 为准（管理员可把保留期改到 1~365 天）
+        const firstRange = raws.find(r => r?.range)?.range;
+        const rangeDays = (r) => {
+          const f = Date.parse(r?.from), t = Date.parse(r?.to);
+          if (!Number.isFinite(f) || !Number.isFinite(t) || t <= f) return null;
+          // 窗口是「N-1 天前的 00:00 → 现在」，跨度 = N-1 天 + 当天已过小时数。
+          // 必须向上取整：Math.round 在上午(不足半天)会算成 N-1，页面「近 N 天」随钟点跳变
+          return Math.max(1, Math.ceil((t - f) / 86400000));
+        };
+        const windowDays = rangeDays(firstRange) || USER_USAGE_WINDOW_DAYS;
+        const retentionDays = Number(firstRange?.retentionDays) || windowDays;
+        const actualWin = (fetched.find(x => x.win) || {}).win || { from: winFrom, to: winTo };
+        return {
+          summary: sumSummaries(raws.map(r => mapSummary(r.summary))),
+          trends: mergeTrends(trendLists),
+          trendsMeta: { scope: 'user', accounts: ids.length },
+          // 统计窗口元信息：前端据此把「总 Token」标成「近 N 天 Token」并提示保留期
+          statsRange: {
+            windowDays,
+            retentionDays,
+            from: actualWin.from.toISOString(),
+            to: actualWin.to.toISOString(),
+          },
+          // 能力标记：网关 usage-statistics 没有失败请求维度（failedRequests 恒 0），
+          // 前端不能用 0 冒充「零失败」，要显示「—」
+          capabilities: { failedRequests: false },
+          models: mergeDist(raws.flatMap(r => mapDistribution(r.models))),
+          providers: mergeDist(raws.flatMap(r => mapDistribution(r.providers))),
+        };
+      })();
+      usageInflight.set(cacheKey, task);
+      let data;
+      try {
+        data = await task;
+      } catch (e) {
+        if (e && e.code === 'GATEWAY_USER_UNBOUND') {
+          return res.json({ data: null, hint: e.message });
+        }
+        throw e;
+      } finally {
+        usageInflight.delete(cacheKey);
+      }
+      usageCache.set(cacheKey, { data, expireAt: Date.now() + USAGE_CACHE_TTL });
       return res.json({ data });
     }
 
@@ -1951,7 +2030,7 @@ router.get('/api/usage/statistics', verifyUser, async (req, res) => {
     }
 
     // 命中缓存直接返回
-    const cached = usageCache.get(req.portalUser.id);
+    const cached = usageCache.get(cacheKey);
     if (cached && cached.expireAt > Date.now()) {
       return res.json({ data: cached.data });
     }
@@ -1992,7 +2071,7 @@ router.get('/api/usage/statistics', verifyUser, async (req, res) => {
     };
 
     // 写入缓存
-    usageCache.set(req.portalUser.id, { data, expireAt: Date.now() + USAGE_CACHE_TTL });
+    usageCache.set(cacheKey, { data, expireAt: Date.now() + USAGE_CACHE_TTL });
 
     res.json({ data });
   } catch (err) {

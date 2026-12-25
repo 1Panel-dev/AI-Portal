@@ -209,6 +209,7 @@
             </h2>
             <div v-if="usageLoading" class="py-8 text-center text-text-secondary text-sm">加载中...</div>
             <div v-else-if="usageError" class="py-4 text-center text-red-500 text-sm">{{ usageError }}</div>
+            <div v-else-if="usageHint" class="py-16 text-center text-text-tertiary text-sm">{{ usageHint }}</div>
             <div v-else-if="!usageData || isEmptyUsageData" class="py-16 text-center text-text-tertiary text-sm">暂无统计数据</div>
             <div v-else>
               <!-- Token 配额 -->
@@ -237,7 +238,7 @@
               <!-- Token 堆叠柱状图（卡片与月份筛选常驻，仅图表区在无数据时显示提示） -->
               <div class="mb-6">
                 <div class="flex items-center justify-between mb-3">
-                  <h3 class="text-[13px] font-semibold text-text">每月 Token 统计</h3>
+                  <h3 class="text-[13px] font-semibold text-text">每月 Token 统计 <span class="font-normal text-[11px] text-text-tertiary ml-1">（按自然月筛选，上方卡片为滚动窗口合计）</span></h3>
                   <div class="relative month-picker">
                     <button @click="monthOpen = !monthOpen" class="flex items-center gap-1 px-2 py-1 text-xs border border-[rgba(0,0,0,0.1)] rounded-lg bg-white hover:border-accent transition-colors">
                       {{ monthLabel }}<span class="text-text-tertiary ml-0.5">▾</span>
@@ -250,6 +251,7 @@
                 <div class="relative bg-[#fafafa] rounded-xl p-4" style="min-height: 268px;">
                   <div ref="tokenChartRef" style="height:260px"></div>
                   <div v-if="!filteredTrends.length" class="absolute inset-0 flex items-center justify-center text-[13px] text-text-tertiary">{{ monthLabel }} 暂无数据</div>
+                  <div v-if="hasMissingTrendDays" class="mt-1 text-[11px] text-amber-600">部分日期因网关限流/超时数据暂缺（按 0 展示），柱状图累加会小于上方卡片汇总</div>
                 </div>
               </div>
 
@@ -595,6 +597,7 @@ function showKeyError(msg, ok = false) {
 const usageData = ref(null)
 const usageLoading = ref(false)
 const usageError = ref('')
+const usageHint = ref('')
 const selectedMonth = ref(new Date().getMonth() + 1)
 const selectedYear = ref(new Date().getFullYear())
 // 可选的年月列表：往前 13 个月 + 当前月
@@ -636,6 +639,8 @@ const filteredTrends = computed(() => {
   return t.filter(v => v.name && v.name.startsWith(ym)
     && (v.zeroFilled || ((v.requestCount || 0) + (v.totalTokens || 0) > 0)))
 })
+// 当前查看月份里是否有「限流/超时补零」的天：提示用户柱状图漏数、与卡片汇总不相等是数据缺失而非统计口径不一致
+const hasMissingTrendDays = computed(() => filteredTrends.value.some(t => t.zeroFilled))
 // 趋势卡片常驻（含月份筛选），无数据时仅图表区显示「暂无数据」
 const isEmptyUsageData = computed(() => {
   const d = usageData.value
@@ -771,7 +776,9 @@ function initReqChart() {
         const d = params[0]?.axisValue || ''
         const bar = params.find(p => p.seriesName === '请求次数')
         const v = bar?.value || 0
-        return `<div style="font-weight:600;margin-bottom:4px;color:#1D2129">${d}</div>
+        const missing = filteredTrends.value.find(t => t.name === d)?.zeroFilled
+          ? `<div style="color:#f59e0b;margin-bottom:4px">该日数据暂缺（网关限流/超时），按 0 展示</div>` : ''
+        return `<div style="font-weight:600;margin-bottom:4px;color:#1D2129">${d}</div>${missing}
           <div style="display:flex;justify-content:space-between;gap:16px;line-height:1.8"><span style="color:#005eeb">● 请求次数</span><span style="color:#1D2129;font-weight:500">${fmtNum(v)}</span></div>`
       }
     },
@@ -862,7 +869,27 @@ const modelPct = (m) => {
   const max = Math.max(...(usageData.value?.models || []).map(v => v.totalTokens || 0), 1)
   return Math.min((m.totalTokens || 0) / max * 100, 100)
 }
-const fetchUsage = async () => { if (!apiKeyData.value) return; usageLoading.value = true; usageError.value = ''; try { const t = localStorage.getItem('token'); const r = await fetch(`${API_BASE}/usage/statistics`,{headers:{Authorization:`Bearer ${t}`}}); const j = await r.json(); usageData.value = j.data || null } catch { usageError.value = '加载失败'; usageData.value = null } finally { usageLoading.value = false } }
+const fetchUsage = async () => {
+  if (!apiKeyData.value || usageLoading.value) return
+  usageLoading.value = true
+  usageError.value = ''
+  usageHint.value = ''
+  try {
+    const t = localStorage.getItem('token')
+    const r = await fetch(`${API_BASE}/usage/statistics`, { headers: { Authorization: `Bearer ${t}` } })
+    const j = await r.json().catch(() => ({}))
+    if (!r.ok) throw new Error(j.error || `加载失败 (HTTP ${r.status})`)
+    usageData.value = j.data || null
+    // 后端明确返回 hint（如「尚未同步到独立网关」）时如实展示，不能混同于「用量为 0」
+    if (!usageData.value && j.hint) usageHint.value = j.hint
+  } catch (e) {
+    // 接口报错必须显示错误，不能静默置 null 让页面误显示「暂无统计数据」
+    usageError.value = e?.message || '加载失败'
+    usageData.value = null
+  } finally {
+    usageLoading.value = false
+  }
+}
 
 // 根据角色动态生成标签页（按菜单权限过滤：API Key 管理/我的技能）
 // 基础信息始终显示，不做权限过滤
